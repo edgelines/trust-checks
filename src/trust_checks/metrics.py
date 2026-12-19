@@ -145,6 +145,17 @@ def _file_length_excluded(path: str, patterns: Sequence[str]) -> bool:
     return any(under(path, pattern) or pure.full_match(pattern) for pattern in patterns)
 
 
+def _has_symlink_component(root: Path, relative: str) -> bool:
+    if not relative:
+        return False
+    current = root
+    for part in PurePosixPath(relative).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
 def _file_length_stats(root: Path, section: FileLength, files: list[str]) -> tuple[int, int, dict[str, int]]:
     count = 0
     excess = 0
@@ -490,7 +501,16 @@ def _missing_sources(root: Path, config: Config) -> dict[str, list[Problem]]:
                     )
         if isinstance(section, FileLength):
             for source in section.roots:
-                if not (root / source).exists():
+                if _has_symlink_component(root, source):
+                    problems.append(
+                        Problem(
+                            config.label,
+                            settings.line_of(config.text, f"[metrics.{name}]"),
+                            f"[metrics.{name}] 의 roots '{source}' 경로에 심볼릭 링크가 있어 원천을 확인할 수 없다 — "
+                            "roots 에는 링크가 아닌 실제 폴더를 적는다",
+                        )
+                    )
+                elif not (root / source).exists():
                     problems.append(
                         Problem(
                             config.label,

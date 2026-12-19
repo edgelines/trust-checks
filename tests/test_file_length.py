@@ -237,6 +237,61 @@ class TestFileLengthValidation:
         assert run(root, "metrics") == 1
         assert "[metrics.file_length] 의 roots 'scripts'" in capsys.readouterr().out
 
+    def test_symlink_root_fails_even_with_label(self, tmp_path, capsys):
+        toml = '[metrics.file_length]\nroots = ["src"]\nextensions = [".py"]\nexclude = []\nlimit = 800\n'
+        root = init_repo(tmp_path / "symlink_root")
+        write(root, "trust.toml", toml)
+        write(root, "lib/new.py", make_lines(801))
+        (root / "src").symlink_to("lib")
+        values = {**dict.fromkeys(config.COMMENT_KEYS, 0), "long_files": 0, "long_files_excess_lines": 0}
+        write(root, BASELINE_PATH, metrics.render_baseline(values))
+        commit_all(root, "base")
+        capsys.readouterr()
+
+        for env in (TODAY_ENV, APPROVED_ENV):
+            assert run_metrics(root, "--check", "--base", "HEAD", env=env) == 1
+            out = capsys.readouterr().out
+            assert "[metrics.file_length] 의 roots 'src'" in out
+            assert "원천을 확인할 수 없다" in out
+            assert "roots 에는 링크가 아닌 실제 폴더를 적는다" in out
+            assert "long_files=읽지 못함" in out
+            assert "long_files_excess_lines=읽지 못함" in out
+        assert run(root, "metrics") == 1
+        assert "roots 에는 링크가 아닌 실제 폴더를 적는다" in capsys.readouterr().out
+
+    def test_symlink_parent_of_root_fails_even_with_label(self, tmp_path, capsys):
+        toml = '[metrics.file_length]\nroots = ["a/src"]\nextensions = [".py"]\nexclude = []\nlimit = 800\n'
+        root = init_repo(tmp_path / "symlink_parent")
+        write(root, "trust.toml", toml)
+        write(root, "real_a/src/new.py", make_lines(801))
+        (root / "a").symlink_to("real_a")
+        values = {**dict.fromkeys(config.COMMENT_KEYS, 0), "long_files": 0, "long_files_excess_lines": 0}
+        write(root, BASELINE_PATH, metrics.render_baseline(values))
+        commit_all(root, "base")
+        capsys.readouterr()
+
+        for env in (TODAY_ENV, APPROVED_ENV):
+            assert run_metrics(root, "--check", "--base", "HEAD", env=env) == 1
+            out = capsys.readouterr().out
+            assert "roots 에는 링크가 아닌 실제 폴더를 적는다" in out
+            assert "long_files=읽지 못함" in out
+            assert "long_files_excess_lines=읽지 못함" in out
+
+    @pytest.mark.parametrize("missing_key", ["long_files", "long_files_excess_lines"])
+    def test_missing_one_baseline_key_fails(self, tmp_path, capsys, missing_key):
+        root = file_length_repo(tmp_path / f"missing_{missing_key}")
+        assert run_metrics(root, "--update") == 0
+        commit_all(root, "base")
+        capsys.readouterr()
+
+        data = json.loads((root / BASELINE_PATH).read_text(encoding="utf-8"))
+        del data[missing_key]
+        write(root, BASELINE_PATH, metrics.render_baseline(data))
+        for env in (TODAY_ENV, APPROVED_ENV):
+            assert run_metrics(root, "--check", "--base", "HEAD", env=env) == 1
+            out = capsys.readouterr().out
+            assert f"기준선에 열쇠 {missing_key} 가 없다" in out
+
 
 class TestFileLengthConfigLoosening:
     def test_raising_limit_needs_label(self, tmp_path, capsys):
@@ -250,6 +305,47 @@ class TestFileLengthConfigLoosening:
         out = capsys.readouterr().out
         assert "[metrics.file_length] 설정이 기준 ref 와 다르다" in out
         assert "baseline-approved" in out
+
+        assert run_metrics(root, "--check", "--base", "HEAD", env=APPROVED_ENV) == 0
+        capsys.readouterr()
+
+    @pytest.mark.parametrize(
+        ("old", "new"),
+        [
+            ('roots = ["src", "scripts"]', 'roots = ["src"]'),
+            ('extensions = [".py", ".sh"]', 'extensions = [".py"]'),
+            ("exclude = []", 'exclude = ["src/ok.py"]'),
+        ],
+    )
+    def test_changing_section_fields_needs_label(self, tmp_path, capsys, old, new):
+        root = file_length_repo(tmp_path / "change_field")
+        assert run_metrics(root, "--update") == 0
+        commit_all(root, "base")
+        capsys.readouterr()
+
+        write(root, "trust.toml", BASE_TOML.replace(old, new))
+        assert run_metrics(root, "--check", "--base", "HEAD") == 1
+        out = capsys.readouterr().out
+        assert "[metrics.file_length] 설정이 기준 ref 와 다르다" in out
+        assert "baseline-approved" in out
+
+        assert run_metrics(root, "--check", "--base", "HEAD", env=APPROVED_ENV) == 0
+        capsys.readouterr()
+
+    def test_changing_key_needs_label(self, tmp_path, capsys):
+        root = file_length_repo(tmp_path / "change_key")
+        assert run_metrics(root, "--update") == 0
+        commit_all(root, "base")
+        capsys.readouterr()
+
+        write(root, "trust.toml", BASE_TOML + 'key = "big_files"\n')
+        values = {**dict.fromkeys(config.COMMENT_KEYS, 0), "big_files": 0, "big_files_excess_lines": 0}
+        write(root, BASELINE_PATH, metrics.render_baseline(values))
+        assert run_metrics(root, "--check", "--base", "HEAD") == 1
+        out = capsys.readouterr().out
+        assert "[metrics.file_length] 의 열쇠 이름(key)을 'long_files' 에서 'big_files' 로 바꿨다" in out
+        assert "long_files 가 지금 꺼져 있다" in out
+        assert "long_files_excess_lines 가 지금 꺼져 있다" in out
 
         assert run_metrics(root, "--check", "--base", "HEAD", env=APPROVED_ENV) == 0
         capsys.readouterr()
