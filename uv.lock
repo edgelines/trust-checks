@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 
 [[package]]
@@ -101,7 +101,7 @@ wheels = [
 
 [[package]]
 name = "trust-checks"
-version = "0.1.2"
+version = "0.1.3"
 source = { editable = "." }
 
 [package.dev-dependencies]

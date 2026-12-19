@@ -22,6 +22,7 @@ from trust_checks.config import (
     Config,
     ConfigError,
     Eslint,
+    FileLength,
     ImportLinter,
     Knip,
     ProseOnly,
@@ -130,6 +131,48 @@ def count_eslint_exceptions(text: str, path: str) -> int:
             raise MetricError(path, 1, f"'{rule}' 의 값이 경로 문자열 목록이 아니다")
         total += len(paths)
     return total
+
+
+def count_lines(text: str) -> int:
+    if not text:
+        return 0
+    lines = text.replace("\r\n", "\n").split("\n")
+    return len(lines) - 1 if lines[-1] == "" else len(lines)
+
+
+def _file_length_excluded(path: str, patterns: Sequence[str]) -> bool:
+    pure = PurePosixPath(path)
+    return any(under(path, pattern) or pure.full_match(pattern) for pattern in patterns)
+
+
+def _has_symlink_component(root: Path, relative: str) -> bool:
+    if not relative:
+        return False
+    current = root
+    for part in PurePosixPath(relative).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _file_length_stats(root: Path, section: FileLength, files: list[str]) -> tuple[int, int, dict[str, int]]:
+    count = 0
+    excess = 0
+    over: dict[str, int] = {}
+    for path in files:
+        if not any(under(path, source) for source in section.roots):
+            continue
+        if _file_length_excluded(path, section.exclude):
+            continue
+        if not any(PurePosixPath(path).name.endswith(ext) for ext in section.extensions):
+            continue
+        lines = count_lines(_read(root, path))
+        if lines > section.limit:
+            count += 1
+            excess += lines - section.limit
+            over[path] = lines
+    return count, excess, over
 
 
 def count_ts_any(text: str) -> int:
@@ -456,6 +499,26 @@ def _missing_sources(root: Path, config: Config) -> dict[str, list[Problem]]:
                             "없는 폴더를 0 으로 세지 않는다",
                         )
                     )
+        if isinstance(section, FileLength):
+            for source in section.roots:
+                if _has_symlink_component(root, source):
+                    problems.append(
+                        Problem(
+                            config.label,
+                            settings.line_of(config.text, f"[metrics.{name}]"),
+                            f"[metrics.{name}] 의 roots '{source}' 경로에 심볼릭 링크가 있어 원천을 확인할 수 없다 — "
+                            "roots 에는 링크가 아닌 실제 폴더를 적는다",
+                        )
+                    )
+                elif not (root / source).exists():
+                    problems.append(
+                        Problem(
+                            config.label,
+                            settings.line_of(config.text, f"[metrics.{name}]"),
+                            f"[metrics.{name}] 의 roots '{source}' 폴더 또는 파일이 없다 — 경로를 고치거나 되살린다. "
+                            "없는 경로를 0 으로 세지 않는다",
+                        )
+                    )
         if isinstance(section, Ty):
             try:
                 _toml(_read(root, section.pyproject), section.pyproject)
@@ -479,6 +542,7 @@ def collect(
     knip: KnipRunner = run_knip,
     ruff: RuffRunner = run_ruff,
     ruff_details: dict[str, list[RuffDiagnostic]] | None = None,
+    file_length_details: dict[str, int] | None = None,
 ) -> tuple[dict[str, int | None], list[Problem]]:
     files = repo_files(root)
     values: dict[str, int | None] = dict.fromkeys(config.metric_keys())
@@ -492,6 +556,19 @@ def collect(
             values[key] = compute()
         except MetricError as error:
             problems.append(_source_problem(key, error))
+    if (file_length := config.get(FileLength)) is not None:
+        if file_length.key in missing:
+            problems.extend(missing[file_length.key])
+        else:
+            try:
+                count, excess, over = _file_length_stats(root, file_length, files)
+            except MetricError as error:
+                problems.append(_source_problem(file_length.key, error))
+            else:
+                values[file_length.key] = count
+                values[file_length.excess_key] = excess
+                if file_length_details is not None:
+                    file_length_details.update(over)
     for section in config.sections.values():
         if isinstance(section, RuffRules):
             try:
@@ -588,6 +665,29 @@ def _read_optional(root: Path, path: str) -> str | None:
 
 def _approval_hint() -> str:
     return f"꼭 늘려야 하면 PR 에 사람이 {LABEL} 표지를 단다(에이전트는 달지 않는다)"
+
+
+def _file_length_problems(
+    root: Path,
+    ref: str,
+    section: FileLength,
+    current: Mapping[str, int | None],
+    reference: Mapping[str, int],
+    details: Mapping[str, int],
+) -> list[Problem]:
+    increased = any(
+        (now := current.get(key)) is not None and (before := reference.get(key)) is not None and now > before
+        for key in section.keys
+    )
+    if not increased:
+        return []
+    worsened: list[tuple[str, int]] = []
+    for path, lines in sorted(details.items()):
+        before = gitfiles.show(root, f"{ref}:{path}")
+        if before is None or lines > count_lines(before.decode("utf-8", "replace")):
+            worsened.append((path, lines))
+    candidates = worsened or sorted(details.items())
+    return [Problem(path, 1, f"{lines}줄(한도 {section.limit}) — 파일을 기능별로 나눈다") for path, lines in candidates]
 
 
 def _ruff_increase_hint(root: Path, ref: str, section: RuffRules, diagnostics: Sequence[RuffDiagnostic]) -> str:
@@ -1069,6 +1169,7 @@ def check(
     is_approved: bool,
     eslint: EslintRunner = run_eslint,
     ruff_details: Mapping[str, list[RuffDiagnostic]] | None = None,
+    file_length_details: Mapping[str, int] | None = None,
 ) -> CheckResult:
     _verify_ref(root, ref)
     result = CheckResult()
@@ -1103,6 +1204,12 @@ def check(
         else:
             result.compared = worktree
             _compare_current(result, keys, current, worktree, path, work_text, is_approved, increase_hint)
+            if not is_approved and (file_length := config.get(FileLength)) is not None:
+                result.problems.extend(
+                    _file_length_problems(
+                        root, effective or ref, file_length, current, worktree, file_length_details or {}
+                    )
+                )
         if ty is not None:
             _compare_ty(result, root, ty, ref, is_approved)
         _settings(result, root, config, None, is_approved, eslint)
@@ -1116,6 +1223,10 @@ def check(
     reference, gated = _reference_values(result, config, base, present, worktree, base_text)
     result.compared = reference
     _compare_current(result, keys, current, reference, path, work_text or base_text, is_approved, increase_hint)
+    if not is_approved and (file_length := config.get(FileLength)) is not None:
+        result.problems.extend(
+            _file_length_problems(root, effective or ref, file_length, current, reference, file_length_details or {})
+        )
     _compare_baselines(result, keys, worktree, base, path, work_text or base_text, is_approved)
     if ty is not None:
         _compare_ty(result, root, ty, ref, is_approved)

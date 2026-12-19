@@ -90,7 +90,29 @@ class ProseOnly:
     heading: str
 
 
-Section = ImportLinter | BannedApi | RuffRules | Eslint | TsAny | Ty | Knip | Quarantine | ProseOnly
+@dataclass(frozen=True)
+class FileLength:
+    key: str
+    roots: tuple[str, ...]
+    extensions: tuple[str, ...]
+    exclude: tuple[str, ...]
+    limit: int
+
+    @property
+    def excess_key(self) -> str:
+        return f"{self.key}_excess_lines"
+
+    @property
+    def keys(self) -> tuple[str, str]:
+        return (self.key, self.excess_key)
+
+
+Section = ImportLinter | BannedApi | RuffRules | Eslint | TsAny | Ty | Knip | Quarantine | ProseOnly | FileLength
+
+
+def section_keys(section: Section) -> tuple[str, ...]:
+    return section.keys if isinstance(section, FileLength) else (section.key,)
+
 
 _FieldSpec = tuple[str, str, object]
 METRIC_SECTIONS: dict[str, tuple[object, type, tuple[_FieldSpec, ...]]] = {
@@ -130,6 +152,16 @@ METRIC_SECTIONS: dict[str, tuple[object, type, tuple[_FieldSpec, ...]]] = {
         ProseOnly,
         (("doc", "path", _REQUIRED), ("heading", "str", "규칙과 강제 수단")),
     ),
+    "file_length": (
+        "long_files",
+        FileLength,
+        (
+            ("roots", "paths", _REQUIRED),
+            ("extensions", "list", _REQUIRED),
+            ("exclude", "paths", ()),
+            ("limit", "int", _REQUIRED),
+        ),
+    ),
 }
 _KEY_ORDER = (
     "import_linter",
@@ -142,6 +174,7 @@ _KEY_ORDER = (
     "knip",
     "ci_quarantine",
     "prose_only_rules",
+    "file_length",
 )
 _TOP = {
     "trust": ("baseline", "node_modules"),
@@ -179,11 +212,11 @@ class Config:
             elif name == "ruff_rules":
                 keys.extend(section.key for section in self.sections.values() if isinstance(section, RuffRules))
             elif name in self.sections:
-                keys.append(self.sections[name].key)
+                keys.extend(section_keys(self.sections[name]))
         return tuple(keys)
 
     def section_of(self, key: str) -> str | None:
-        return next((name for name, value in self.sections.items() if value.key == key), None)
+        return next((name for name, value in self.sections.items() if key in section_keys(value)), None)
 
     def ts_lib(self, root: Path) -> Path | None:
         if self.node_modules is None:
@@ -264,6 +297,18 @@ class _Reader:
             raise self.fail(f"{where} 의 {name} 이 비었다 — 하나 이상 적거나 절을 지운다")
         return tuple(item.strip() for item in value)
 
+    def positive_int(self, table: Mapping, name: str, where: str, default: object) -> int:
+        if name not in table:
+            if default is _REQUIRED:
+                raise self.fail(
+                    f"{where} 에 {name} 이 없다 — {name} = 800 처럼 1 이상 정수를 적는다(README 의 trust.toml 절)"
+                )
+            return int(default) if isinstance(default, int) else 0
+        value = table[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise self.fail(f"{where} 의 {name} 은 1 이상 정수여야 한다 — {name} = 800 처럼 고친다")
+        return value
+
 
 def _section(reader: _Reader, name: str, table: dict, where: str) -> Section:
     default_key, kind, fields = METRIC_SECTIONS[name]
@@ -280,6 +325,8 @@ def _section(reader: _Reader, name: str, table: dict, where: str) -> Section:
             values[field_name] = tuple(norm_dir(reader.path(item, field_name, where)) for item in items)
         elif field_kind == "list":
             values[field_name] = reader.strings(table, field_name, where, default)
+        elif field_kind == "int":
+            values[field_name] = reader.positive_int(table, field_name, where, default)
         else:
             value = str(reader.string(table, field_name, where, default))
             if field_kind == "dir":
@@ -295,6 +342,12 @@ def _section(reader: _Reader, name: str, table: dict, where: str) -> Section:
             raise reader.fail(f"{where} 의 version 에 정확한 Ruff 판을 적는다(예: 0.15.0)")
         if len(section.fix.splitlines()) != 1:
             raise reader.fail(f"{where} 의 fix 에 고칠 방법을 한 줄로 적는다")
+    if isinstance(section, FileLength) and any(
+        not ext.startswith(".") or len(ext) < 2 or "/" in ext for ext in section.extensions
+    ):
+        raise reader.fail(
+            f"{where} 의 extensions 항목은 '.' 으로 시작하는 확장자여야 한다 — extensions = [\".py\"] 처럼 고친다"
+        )
     return section
 
 
@@ -336,11 +389,10 @@ def parse(text: str, label: str, relative: str | None = None, root: Path | None 
             continue
         for where, table in _metric_entries(reader, metrics, name):
             section = _section(reader, name, table, where)
-            if section.key in owners:
-                raise reader.fail(
-                    f"{where} 의 열쇠 이름 '{section.key}' 가 {owners[section.key]} 과 겹친다 — key 를 다르게 쓴다"
-                )
-            owners[section.key] = where
+            for key in section_keys(section):
+                if key in owners:
+                    raise reader.fail(f"{where} 의 열쇠 이름 '{key}' 가 {owners[key]} 과 겹친다 — key 를 다르게 쓴다")
+                owners[key] = where
             identifier = f"{name}.{section.key}" if isinstance(section, RuffRules) else name
             sections[identifier] = section
             raw[identifier] = {key: value for key, value in table.items() if key != "key"}

@@ -106,9 +106,19 @@ def _metrics(
 ) -> Output:
     keys = config.metric_keys()
     ruff_details: dict[str, list[RuffDiagnostic]] = {}
-    current, problems = metrics.collect(root, config, knip, ruff, ruff_details if args.check else None)
+    file_length_details: dict[str, int] = {}
+    current, problems = metrics.collect(
+        root,
+        config,
+        knip,
+        ruff,
+        ruff_details if args.check else None,
+        file_length_details if args.check else None,
+    )
     if args.check:
-        result = metrics.check(root, config, args.base, current, checks.approved(env), eslint, ruff_details)
+        result = metrics.check(
+            root, config, args.base, current, checks.approved(env), eslint, ruff_details, file_length_details
+        )
         lines = metrics.metric_lines(keys, current, result.compared)
         notices = result.notices
         problems = [*problems, *result.problems]
