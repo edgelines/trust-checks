@@ -27,7 +27,7 @@ jobs:
           python-version: '3.14'
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.0'
+          bun-version: '1.4.5'
       - name: Install TS dependencies
         run: __INSTALL_TS_DEPENDENCIES__
       - name: Check changed file comments
