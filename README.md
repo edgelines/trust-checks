@@ -235,6 +235,8 @@ limit = 800
 | `__RUNNER_LABELS__` | 러너 라벨(예 `[self-hosted, macOS]`) |
 | `__INSTALL_TS_DEPENDENCIES__` | TS 의존 설치(예 `cd frontend && bun install --frozen-lockfile`). TS/JS 대상이 없으면 이 단계와 `setup-bun` 을 지운다 |
 
+틀의 외부 액션은 커밋 SHA 로 고정돼 있다. 올릴 때도 SHA 로 적고, 버전 주석은 주석 검사에 걸리므로 PR 본문에 버전을 적는다.
+
 공개 저장소에서 self-hosted 러너를 쓰면 잡에 `if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository` 조건을 넣는다(바깥 fork PR 이 러너에서 코드를 돌리지 못하게).
 
 `baseline-approved` 표지는 사람만 단다. 에이전트는 달지 않는다.
